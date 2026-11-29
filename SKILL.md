@@ -4,7 +4,7 @@ description: "Use whenever an agent needs scratch space or a scratchpad: downloa
 compatibility: "Requires Node.js 18 or later. The GitHub route also requires npm and network access when uncached."
 metadata:
   author: "Leeor Nahum"
-  version: "1.4.0"
+  version: "1.4.1"
 ---
 
 # Agent Temp
@@ -45,6 +45,7 @@ node scripts/agent-temp.mjs prune
 | Claude Code | The scratchpad directory the session names, when it is under the root. Otherwise a per-task folder from `new` |
 | Claude Code subagent | A per-task folder from `new`, since it shares its session's scratchpad |
 | Codex | A per-task folder from `new` with `--harness codex`. It has no scratchpad |
+| T3 Code | Each agent it runs follows that agent's own row above. T3 Code's own folders, the working folder of each chat started without a project and its worktrees, stay where it puts them, since the app manages them |
 | Any other | A per-task folder from `new` with the harness's name |
 
 Each parallel session or subagent uses its own per-task folder or scratchpad, never a sibling's.
