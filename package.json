@@ -1,6 +1,6 @@
 {
   "name": "agent-temp",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Creates per-task temp folders under one root, removes the one temp file or folder it is given, and prunes what has gone stale.",
   "type": "module",
   "bin": {

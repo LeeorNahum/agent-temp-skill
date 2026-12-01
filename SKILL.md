@@ -4,7 +4,7 @@ description: "Use whenever an agent needs scratch space or a scratchpad: downloa
 compatibility: "Requires Node.js 18 or later. The GitHub route also requires npm and network access when uncached."
 metadata:
   author: "Leeor Nahum"
-  version: "1.4.1"
+  version: "1.4.2"
 ---
 
 # Agent Temp

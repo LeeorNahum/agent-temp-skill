@@ -159,11 +159,13 @@ function parseAge(value) {
   return days;
 }
 
-// Newest modified time among the files under a path, never following links.
-// A link counts as an entry of its own. A tree with no files falls back to the
-// top folder's own modified time.
-function newestMtime(path, stat) {
-  if (!stat.isDirectory() || stat.isSymbolicLink()) return stat.mtimeMs;
+// Newest modified time among the files under a path when none is recent, or
+// null as soon as one is, since that file alone keeps the unit. Links are never
+// followed, and a link counts as an entry of its own. A tree with no files is
+// judged by the top folder's own modified time.
+function newestMtimeIfOld(path, stat, isRecent) {
+  const ownIfOld = isRecent(stat.mtimeMs) ? null : stat.mtimeMs;
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return ownIfOld;
   let newest = -Infinity;
   const stack = [path];
   while (stack.length) {
@@ -172,7 +174,7 @@ function newestMtime(path, stat) {
     try {
       entries = readdirSync(dir);
     } catch {
-      return Date.now(); // An unreadable tree cannot be judged old, so it is kept.
+      return null; // An unreadable tree cannot be judged old, so it is kept.
     }
     for (const name of entries) {
       const full = join(dir, name);
@@ -180,13 +182,14 @@ function newestMtime(path, stat) {
       try {
         s = lstatSync(full);
       } catch {
-        return Date.now();
+        return null;
       }
       if (s.isDirectory() && !s.isSymbolicLink()) stack.push(full);
+      else if (isRecent(s.mtimeMs)) return null;
       else newest = Math.max(newest, s.mtimeMs);
     }
   }
-  return newest === -Infinity ? stat.mtimeMs : newest;
+  return newest === -Infinity ? ownIfOld : newest;
 }
 
 function remove(path, stat) {
@@ -416,6 +419,7 @@ function clearWorktrees(worktrees) {
 
 function prune(root, maxAgeDays, dryRun) {
   const now = Date.now();
+  const isRecent = (mtime) => (now - mtime) / DAY_MS <= maxAgeDays;
   const result = { root, maxAgeDays, dryRun, deleted: [], kept: 0, keptForGit: [], failed: [], staleWorktreeEntries: [] };
   const visit = (dir, level) => {
     for (const name of listEntries(dir)) {
@@ -441,12 +445,12 @@ function prune(root, maxAgeDays, dryRun) {
         visit(path, "project");
         continue;
       }
-      const ageDays = (now - newestMtime(path, stat)) / DAY_MS;
-      if (ageDays <= maxAgeDays) {
+      const newest = newestMtimeIfOld(path, stat, isRecent);
+      if (newest === null) {
         result.kept++;
         continue;
       }
-      const record = { path, ageDays: Math.floor(ageDays) };
+      const record = { path, ageDays: Math.floor((now - newest) / DAY_MS) };
       let worktrees = [];
       if (isFolder && level !== "bundled") {
         const hold = gitHold(path);
