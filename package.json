@@ -1,7 +1,7 @@
 {
   "name": "agent-temp",
-  "version": "1.4.2",
-  "description": "Creates per-task temp folders under one root, removes the one temp file or folder it is given, and prunes what has gone stale.",
+  "version": "2.0.0",
+  "description": "Creates per-task temp folders under one root, removes the one temp file or folder it is given, prunes what has gone stale after backing up Git work that exists nowhere else, and reports what the root holds.",
   "type": "module",
   "bin": {
     "agent-temp": "scripts/agent-temp.mjs"
