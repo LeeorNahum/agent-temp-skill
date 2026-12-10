@@ -19,6 +19,19 @@ const BACKUP_MAX_AGE_DAYS = 60;
 const BACKUP_MAX_BYTES = 100_000_000;
 // How many entries report lists one by one before it sums up the rest.
 const REPORT_LINES = 25;
+// A folder whose newest file is this old loses its rebuildable output, whatever
+// else keeps the folder. Output is a folder a reinstall, rebuild, or download
+// recreates: dependencies, framework caches, and downloaded model caches by
+// name, and build folders only where Git ignores them, since a build folder can
+// also hold source. Names match without case where Git's do.
+const STRIP_AGE_DAYS = 1;
+const REBUILDABLE = new Set([
+  "node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache",
+  "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "huggingface",
+]);
+const BUILD_FOLDERS = new Set(["build", "dist", "out", "target"]);
+// A Hugging Face cache keeps each download in a folder named like models--org--name.
+const MODEL_CACHE = /^(models|datasets|spaces)--./;
 
 const HELP = `agent-temp: one root for agent temp files, pruned on use.
 
@@ -32,10 +45,11 @@ Usage:
       List the root's entries, biggest first, with each one's size, age, and
       what the next prune will do to it, and name folders outside the root
       that look like agent temp. It sizes every file, so on a large root it
-      takes minutes.
+      takes minutes. The strip of rebuildable output from kept folders is
+      shown by prune --dry-run, not here.
   agent-temp clean <path> [--dry-run] [options]
       Delete one temp file or folder, or empty one Claude Code scratchpad,
-      unless it holds Git work that exists nowhere else.
+      Git work included.
   agent-temp root [options]
       Print the root path.
 
@@ -76,6 +90,13 @@ worktree, a linked worktree outside the folder, or a Git folder whose working
 tree was not inspected. Backups are
 deleted once they are ${BACKUP_MAX_AGE_DAYS} days old.
 
+Whatever else keeps a folder, once its newest file is ${STRIP_AGE_DAYS} day old the prune deletes
+the rebuildable output in it: node_modules and other dependency, framework
+cache, and downloaded model cache folders by name, and build, dist, out, and
+target folders where Git ignores them. A folder with a tracked file or a
+repository of its own inside stays. No source file and no Git work is deleted.
+prune --dry-run reports it.
+
 clean acts on exactly the path it is given:
   - a scratchpad at <root>/claude[-<uid>]/<project>/<session>/scratchpad is
     emptied and left in place
@@ -83,15 +104,14 @@ clean acts on exactly the path it is given:
   - a file or folder directly under the root, or inside a folder there, is
     deleted, except the claude or claude-<uid> folder and what it holds, and
     the ${BACKUPS} folder and what it holds
-It refuses any other path, a link, and a missing path. It runs the same Git
-check as prune, at any depth, but never backs anything up. It also keeps a path
-inside a Git checkout or Git folder, and a path inside a task folder or
-scratchpad that holds any Git repository, which only the prune of that whole
-folder removes. When it finds work to keep, it deletes nothing. Ignored files do
-not count as work. It cannot tell which task a folder belongs to. On Windows, a
-file open in another program also stops it before anything changes, and
---dry-run skips that test. It exits 0 when done, 1 when a delete failed partway,
-2 when it refuses the path, and 3 when it keeps the path and deletes nothing.
+It refuses any other path, a link, and a missing path. It deletes exactly that
+path, Git checkouts and repositories inside it included, with no check of their
+work and no backup, and removes the entry a deleted linked worktree leaves in its
+main repository so the repository stops listing it. It cannot tell which task a
+folder belongs to. On Windows, a file open in another program stops it before
+anything changes, and --dry-run skips that test. It exits 0 when done, 1 when a
+delete failed partway, 2 when it refuses the path, and 3 when it deletes nothing
+because something in the path is open elsewhere or cannot be read.
 `;
 
 function fail(message) {
@@ -244,6 +264,27 @@ function remove(path, stat) {
   } else rmSync(path, { recursive: true, force: true, maxRetries: 3 });
 }
 
+// The total size of the files under a folder, never following links, or null
+// when a part cannot be read.
+function folderBytes(path) {
+  let bytes = 0;
+  const stack = [path];
+  while (stack.length) {
+    const dir = stack.pop();
+    try {
+      for (const name of readdirSync(dir)) {
+        const full = join(dir, name);
+        const s = lstatSync(full);
+        if (s.isDirectory() && !s.isSymbolicLink()) stack.push(full);
+        else bytes += s.size;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return bytes;
+}
+
 // Git matches its own file names without regard to case where the file system
 // does, and the folder names below are matched the same way.
 const foldsCase = process.platform === "win32" || process.platform === "darwin";
@@ -376,8 +417,6 @@ function findGit(unit) {
   return { checkouts, stores };
 }
 
-const unreadable = "could not be inspected";
-
 // Whether a path exists as an entry of its own, a dangling link included. Any
 // doubt counts as present.
 function present(path) {
@@ -387,6 +426,18 @@ function present(path) {
   } catch (error) {
     return error.code !== "ENOENT";
   }
+}
+
+// A checkout's own Git folder and its repository's, which differ for a linked
+// worktree, or null when Git cannot say.
+function gitDirs(checkout) {
+  const dirs = git(checkout, ["rev-parse", "--absolute-git-dir", "--git-common-dir"]);
+  if (dirs.status !== 0) return null;
+  const [gitLine, commonLine] = lines(dirs.out);
+  if (!gitLine || !commonLine) return null;
+  const gitDir = resolve(gitLine);
+  const commonDir = resolve(checkout, commonLine);
+  return { gitDir, commonDir, linked: norm(gitDir) !== norm(commonDir) };
 }
 
 // States of a working tree that a backup of its files, its staged changes as a
@@ -401,15 +452,11 @@ const UNMERGED = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
 // The refs of a repository whose Git folder is inside the unit are judged with
 // that Git folder. Returns true when the inspection should stop.
 function inspectCheckout(checkout, unit, used, found, note) {
-  const dirs = git(checkout, ["rev-parse", "--absolute-git-dir", "--git-common-dir"]);
-  if (dirs.status !== 0) return note(checkout, failedInspection(), true);
-  const [gitLine, commonLine] = lines(dirs.out);
-  if (!gitLine || !commonLine) return note(checkout, failedInspection(), true);
-  const gitDir = resolve(gitLine);
-  const commonDir = resolve(checkout, commonLine);
+  const dirs = gitDirs(checkout);
+  if (!dirs) return note(checkout, failedInspection(), true);
+  const { gitDir, commonDir, linked } = dirs;
   used.add(norm(gitDir));
   used.add(norm(commonDir));
-  const linked = norm(gitDir) !== norm(commonDir);
   if (!linked) found.mains.set(norm(commonDir), checkout);
   const tree = { checkout, gitDir, commonDir, linked, staged: false, files: [], links: [], deleted: [], ownRefs: [], bundleRevs: [] };
 
@@ -490,7 +537,7 @@ function inspectCheckout(checkout, unit, used, found, note) {
     if (!isSameOrInside(commonDir, unit)) found.worktrees.push({ repo: commonDir, entry: gitDir, path: checkout });
   }
   // Refs of the worktree alone at commits a remote holds lose only their names,
-  // which the prune saves without making clean keep the folder.
+  // which the prune saves.
   if (tree.staged || tree.files.length || tree.links.length || tree.deleted.length || tree.bundleRevs.length || tree.ownRefs.length) found.trees.push(tree);
   return false;
 }
@@ -542,7 +589,7 @@ function inspectStore(store, unit, used, found, note) {
   if (unpushed.out.trim() && hasRemote && note(store, "has commits not on any remote-tracking branch", false)) return true;
   // Any object no remote-tracking branch reaches goes in the bundle, an
   // annotated tag object among them. A tag fetched from a remote cannot be told
-  // apart from one made here, so tags alone do not make clean keep the folder.
+  // apart from one made here, so tags alone do not call for a backup.
   const unreached = at(["rev-list", "-n", "1", "--objects", ...revs]);
   if (unreached.status !== 0) return note(store, failedInspection(), true);
   if (unreached.out.trim()) repo.revs = revs;
@@ -550,7 +597,7 @@ function inspectStore(store, unit, used, found, note) {
   const mirrored = new Set(all.filter(([, ref]) => ref.startsWith("refs/remotes/")).map(([sha, ref]) => `${sha} ${ref.split("/").slice(3).join("/")}`));
   // A branch under a name no remote-tracking branch has at that commit, or a ref
   // outside branches and tags, at a commit a remote holds, loses only its name.
-  // The prune saves it, but it does not make clean keep the folder.
+  // The prune saves it.
   const unmirrored = hasRemote && repo.refs.some(([sha, ref]) =>
     ref.startsWith("refs/heads/") ? !mirrored.has(`${sha} ${ref.slice("refs/heads/".length)}`) : !ref.startsWith("refs/tags/"));
 
@@ -570,18 +617,16 @@ function inspectStore(store, unit, used, found, note) {
   return false;
 }
 
-// What deleting a unit would lose. hold is the first reason found in check
-// order, which clean reports. keep is a condition a backup cannot capture
-// faithfully, which makes the prune keep the unit. trees and repos list what a
-// backup must hold. With firstOnly, inspection stops at the first reason.
-function inspectGit(unit, firstOnly) {
+// What deleting a unit would lose. keep is the first condition a backup cannot
+// capture faithfully, which makes the prune keep the unit. trees and repos list
+// what a backup must hold.
+function inspectGit(unit) {
   // mains maps a repository's Git folder to its main working tree, which Git
   // does not record when the two are kept apart.
-  const found = { hold: null, keep: null, trees: [], repos: [], worktrees: [], mains: new Map() };
+  const found = { keep: null, trees: [], repos: [], worktrees: [], mains: new Map() };
   const note = (at, reason, unsaveable) => {
-    found.hold ??= { at, reason };
-    if (unsaveable) found.keep = { at, reason };
-    return unsaveable || firstOnly;
+    if (unsaveable) found.keep ??= { at, reason };
+    return unsaveable;
   };
   const scan = findGit(unit);
   if (scan === null) {
@@ -623,6 +668,75 @@ function clearWorktrees(worktrees) {
   return stale;
 }
 
+// The linked worktrees under a path whose repository is outside it, each with
+// the entry it keeps in that repository, so the entry can be cleared once the
+// path is deleted. Null when a part of the path cannot be read.
+function worktreesUnder(path) {
+  const scan = findGit(path);
+  if (scan === null) return null;
+  const worktrees = [];
+  for (const checkout of scan.checkouts) {
+    const dirs = gitDirs(checkout);
+    if (dirs?.linked && !isSameOrInside(dirs.commonDir, path)) worktrees.push({ repo: dirs.commonDir, entry: dirs.gitDir, path: checkout });
+  }
+  return worktrees;
+}
+
+// The folders of rebuildable output in a unit that the prune strips, each with
+// its size, or null when a part of the unit cannot be read. Dependency, cache,
+// and model folders match by name. A build folder matches only where Git
+// ignores it, since one can also hold source. In a checkout, a folder with a
+// tracked file is source and stays, and so does any folder holding a repository
+// of its own. A folder is never entered once it matches, and a link is never
+// followed.
+function rebuildableOutput(unit) {
+  const out = [];
+  const stack = [{ dir: unit, repo: null }];
+  const named = (set, name) => set.has(foldsCase ? name.toLowerCase() : name);
+  while (stack.length) {
+    const { dir, repo: above } = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return null;
+    }
+    if (isGitFolder(entries)) continue;
+    const repo = isCheckout(entries) ? dir : above;
+    for (const name of entries) {
+      if (sameName(name, ".git")) continue;
+      const full = join(dir, name);
+      let s;
+      try {
+        s = lstatSync(full);
+      } catch {
+        return null;
+      }
+      if (!s.isDirectory() || s.isSymbolicLink()) continue;
+      const byName = named(REBUILDABLE, name) || MODEL_CACHE.test(name);
+      const build = named(BUILD_FOLDERS, name);
+      if (!byName && !build) {
+        stack.push({ dir: full, repo });
+        continue;
+      }
+      const rel = repo && relative(repo, full).split(sep).join("/");
+      if (build && !(repo && git(repo, ["check-ignore", "-q", "--", rel]).status === 0)) {
+        stack.push({ dir: full, repo });
+        continue;
+      }
+      if (repo) {
+        const tracked = git(repo, ["--literal-pathspecs", "ls-files", "-z", "--cached", "--", rel]);
+        if (tracked.status !== 0 || tracked.out) continue;
+      }
+      const inside = findGit(full);
+      if (inside === null || inside.checkouts.length || inside.stores.length) continue;
+      const bytes = folderBytes(full);
+      if (bytes !== null) out.push({ path: full, bytes, stat: s });
+    }
+  }
+  return out;
+}
+
 // The Git bundles a backup holds: one per Git folder, and one per linked
 // worktree with commits of its own, made where Git can reach their objects.
 const bundlesOf = (found) => [
@@ -646,7 +760,7 @@ function estimateBackup(found) {
 // What the prune does with an old folder: deletes it, backs it up and then
 // deletes it, or keeps it, with the reason.
 function judgeFolder(unit) {
-  const found = inspectGit(unit, false);
+  const found = inspectGit(unit);
   if (found.keep) return { action: "keep", ...found.keep };
   if (!found.trees.length && !found.repos.length) return { action: "delete", worktrees: found.worktrees };
   const estimate = estimateBackup(found);
@@ -964,12 +1078,36 @@ function backUp(root, unit, found) {
   }
 }
 
+// Deletes the rebuildable output in a folder unit the prune keeps, and records
+// what went. The caller has settled that the unit's newest file is old enough.
+function stripUnit(unit, dryRun, result) {
+  const output = rebuildableOutput(unit.path);
+  if (!output?.length) return;
+  const record = { path: unit.path, folders: [], bytes: 0 };
+  for (const item of output) {
+    if (!dryRun) {
+      try {
+        remove(item.path, item.stat);
+      } catch (error) {
+        result.stripFailed.push({ path: item.path, error: error.code ?? error.message });
+        continue;
+      }
+    }
+    record.folders.push(item.path);
+    record.bytes += item.bytes;
+  }
+  if (!record.folders.length) return;
+  result.stripped.push(record);
+  result.strippedBytes += record.bytes;
+}
+
 function prune(root, maxAgeDays, dryRun) {
   const now = Date.now();
   const result = {
     root, maxAgeDays, dryRun,
     deleted: [], kept: 0, keptForGit: [], unreadable: [], failed: [], staleWorktreeEntries: [],
-    deletedBytes: 0, backupBytes: 0, freedBytes: 0,
+    stripped: [], stripFailed: [],
+    deletedBytes: 0, backupBytes: 0, strippedBytes: 0, freedBytes: 0,
   };
   if (rootIsGit(root)) {
     result.rootIsGit = true;
@@ -978,15 +1116,24 @@ function prune(root, maxAgeDays, dryRun) {
   for (const unit of units(root)) {
     const limit = unit.kind === "backup" ? BACKUP_MAX_AGE_DAYS : maxAgeDays;
     const old = measureIfOld(unit.path, unit.stat, (mtime) => (now - mtime) / DAY_MS <= limit);
+    const strippable = unit.isFolder && unit.kind === "entry";
     if (old === null || old === UNREAD) {
       result.kept++;
       if (old === UNREAD) result.unreadable.push({ path: unit.path });
+      // Under the age limit but with nothing in it newer than the strip age.
+      else if (strippable) {
+        const idle = measureIfOld(unit.path, unit.stat, (mtime) => (now - mtime) / DAY_MS < STRIP_AGE_DAYS);
+        if (idle && idle !== UNREAD) stripUnit(unit, dryRun, result);
+      }
       continue;
     }
     const record = { path: unit.path, ageDays: Math.floor((now - old.newest) / DAY_MS), bytes: old.bytes };
-    const keep = (at, reason) => {
+    // A folder the prune keeps is old enough to be stripped, unless it changed
+    // while a backup of it was being made.
+    const keep = (at, reason, strip = true) => {
       result.kept++;
       result.keptForGit.push({ ...record, at, reason });
+      if (strip && strippable) stripUnit(unit, dryRun, result);
     };
     let worktrees = [];
     if (unit.isFolder && unit.kind === "entry") {
@@ -1014,7 +1161,7 @@ function prune(root, maxAgeDays, dryRun) {
           const stat = lstatSync(unit.path, { throwIfNoEntry: false });
           const again = stat && measureIfOld(unit.path, stat, (mtime) => (now - mtime) / DAY_MS <= limit);
           if (again?.newest !== old.newest || again.bytes !== old.bytes) {
-            keep(unit.path, `changed while it was being backed up, so it was kept, with the backup in ${under(root, saved.path)}`);
+            keep(unit.path, `changed while it was being backed up, so it was kept, with the backup in ${under(root, saved.path)}`, false);
             continue;
           }
         }
@@ -1034,7 +1181,7 @@ function prune(root, maxAgeDays, dryRun) {
     result.deletedBytes += record.bytes;
     if (!dryRun) result.staleWorktreeEntries.push(...clearWorktrees(worktrees));
   }
-  result.freedBytes = result.deletedBytes - result.backupBytes;
+  result.freedBytes = result.deletedBytes - result.backupBytes + result.strippedBytes;
   return result;
 }
 
@@ -1058,7 +1205,9 @@ const under = (root, path) => (isSameOrInside(path, root) ? relative(root, path)
 function pruneLine(result) {
   const parts = [];
   const backedUp = result.deleted.filter((item) => item.backup).length;
-  if (result.deleted.length) parts.push(`deleted ${count(result.deleted.length, "old entry", "old entries")}, freeing ${size(result.freedBytes)}`);
+  if (result.deleted.length) parts.push(`deleted ${count(result.deleted.length, "old entry", "old entries")}, freeing ${size(result.deletedBytes - result.backupBytes)}`);
+  if (result.stripped.length) parts.push(`stripped rebuildable output from ${count(result.stripped.length, "folder")}, freeing ${size(result.strippedBytes)}`);
+  if (result.stripFailed.length) parts.push(`could not strip ${count(result.stripFailed.length, "folder")}`);
   if (backedUp) parts.push(`backed up ${count(backedUp, "of them", "of them")} first`);
   const keptOld = result.keptForGit.length + result.unreadable.length;
   if (keptOld) parts.push(`kept ${count(keptOld, "old folder")} (prune --dry-run says which and why)`);
@@ -1078,14 +1227,14 @@ function printPrune(result, list) {
     console.log(`Pruned nothing: ${root} is a Git checkout or Git folder, which owns what is in it.`);
     return;
   }
-  if (!result.deleted.length && !result.keptForGit.length && !result.unreadable.length && !result.failed.length) {
+  if (!result.deleted.length && !result.stripped.length && !result.stripFailed.length && !result.keptForGit.length && !result.unreadable.length && !result.failed.length) {
     console.log(`Nothing old in ${root}. Kept ${count(recent, "recent entry", "recent entries")}.`);
     return;
   }
   if (result.deleted.length) {
     const about = dryRun ? "about " : "";
     console.log(
-      `${dryRun ? "Would delete" : "Deleted"} ${count(result.deleted.length, "old entry", "old entries")}, freeing ${about}${size(result.freedBytes)}` +
+      `${dryRun ? "Would delete" : "Deleted"} ${count(result.deleted.length, "old entry", "old entries")}, freeing ${about}${size(result.deletedBytes - result.backupBytes)}` +
         (backups.length ? ` after ${about}${size(result.backupBytes)} of backups.` : "."),
     );
     // Each backed-up entry has a line of its own below.
@@ -1099,6 +1248,19 @@ function printPrune(result, list) {
       console.log(`  ${item(entry)}: ${dryRun ? `about ${size(entry.backupBytes)}` : `${under(root, entry.backup)}, ${size(entry.backupBytes)}`}`);
     }
   }
+  if (result.stripped.length) {
+    const about = dryRun ? "about " : "";
+    const folders = result.stripped.reduce((total, entry) => total + entry.folders.length, 0);
+    console.log(
+      `${dryRun ? "Would strip" : "Stripped"} ${count(folders, "rebuildable folder")} from ${count(result.stripped.length, "entry", "entries")} idle for a day, freeing ${about}${size(result.strippedBytes)}` +
+        (list ? ":" : ", the biggest entries:"),
+    );
+    const shown = [...result.stripped].sort((a, b) => b.bytes - a.bytes).slice(0, list ? Infinity : 5);
+    for (const entry of shown) {
+      console.log(`  ${under(root, entry.path)} (${size(entry.bytes)}): ${entry.folders.map((folder) => under(entry.path, folder)).join(", ")}`);
+    }
+  }
+  for (const entry of result.stripFailed) console.log(`Could not strip ${under(root, entry.path)}: ${entry.error}`);
   if (result.keptForGit.length || result.unreadable.length) {
     console.log(dryRun ? "Would keep:" : "Kept:");
     for (const entry of result.keptForGit) {
@@ -1405,47 +1567,25 @@ function cleanTarget(root, pathArg) {
   if (isSameOrInside(cwd, path) && !(scratchpad && norm(cwd) === norm(path))) {
     fail(`refusing ${path}: the current folder is inside it, run clean from another folder`);
   }
-  // The unit is the folder directly under the root, or the scratchpad. A path
-  // inside one is judged with all of it.
-  const unit = join(root, ...parts.slice(0, isHarnessHolder(parts[0]) && parts.length > 1 ? 4 : 1));
-  return { path, unit, empty: scratchpad, folder: stat.isDirectory() };
+  return { path, empty: scratchpad, folder: stat.isDirectory() };
 }
 
-// Exit code of clean when it keeps the folder and deletes nothing.
+// Exit code of clean when another program holds something open or a part cannot
+// be read, so it deletes nothing.
 const KEPT = 3;
 
-// Deletes the folder, or empties the scratchpad, once the Git check finds
-// nothing to keep. Returns the process exit code.
+// Deletes the folder or file, or empties the scratchpad, whatever it holds,
+// Git work included. Returns the process exit code.
 function clean(root, pathArg, dryRun) {
-  const { path, unit, empty, folder } = cleanTarget(root, pathArg);
+  const { path, empty, folder } = cleanTarget(root, pathArg);
   const kept = (at, reason) => {
     console.error(`agent-temp: kept ${path} and deleted nothing: ${at} ${reason}`);
     return KEPT;
   };
-  // Git work elsewhere in the same unit can own this path, as a Git folder whose
-  // working tree it is does, or depend on it, as a clone borrowing its objects
-  // does. A path inside a unit holding any Git work is left for the whole unit.
-  if (norm(unit) !== norm(path)) {
-    const found = findGit(unit);
-    if (found === null) return kept(unit, "has a part that could not be read");
-    const first = found.checkouts[0] ?? found.stores[0];
-    if (first) return kept(first, `is Git work in ${unit}, which may own or depend on this path, so it goes only with that whole folder, through the prune`);
-  }
-  // The scan below looks only down, so a checkout or Git folder above the path,
-  // which would own it, is looked for separately, up to and including the root.
-  for (let dir = dirname(path); isSameOrInside(dir, root); dir = dirname(dir)) {
-    let entries;
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      return kept(dir, unreadable);
-    }
-    if (isCheckout(entries)) return kept(dir, "is a Git checkout that holds it, so its work was not inspected");
-    if (isGitFolder(entries)) return kept(dir, "is a Git folder that holds it");
-    if (norm(dir) === norm(root)) break;
-  }
-  const inspected = folder ? inspectGit(path, true) : { hold: null, worktrees: [] };
-  if (inspected.hold) return kept(inspected.hold.at, inspected.hold.reason);
+  // A linked worktree leaves an entry in its main repository, which is cleared
+  // after the delete so the repository stops listing it.
+  const worktrees = folder ? worktreesUnder(path) : [];
+  if (worktrees === null) return kept(path, "has a part that could not be read");
   if (dryRun) {
     console.log(`would ${empty ? "empty" : "delete"} ${path}`);
     return 0;
@@ -1488,7 +1628,7 @@ function clean(root, pathArg, dryRun) {
   }
   // Only after a full delete, since a worktree left in the tombstone still
   // needs its entry.
-  for (const repo of clearWorktrees(inspected.worktrees)) console.error(`agent-temp: could not clear the stale worktree entry in ${repo}`);
+  for (const repo of clearWorktrees(worktrees)) console.error(`agent-temp: could not clear the stale worktree entry in ${repo}`);
   console.log(`${empty ? "emptied" : "deleted"} ${path}`);
   return 0;
 }
@@ -1539,7 +1679,7 @@ if (!isMainThread) {
     const result = prune(root, maxAgeDays, Boolean(flags["dry-run"]));
     if (flags.json) console.log(JSON.stringify(result, null, 2));
     else printPrune(result, Boolean(flags.list));
-    if (result.failed.length) process.exitCode = 1;
+    if (result.failed.length || result.stripFailed.length) process.exitCode = 1;
   } else if (command === "report") {
     if (rest.length) fail("report takes no positional arguments");
     refuse("report", ["dry-run", "harness", "no-prune"]);
