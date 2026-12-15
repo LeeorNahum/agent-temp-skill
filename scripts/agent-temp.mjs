@@ -28,6 +28,7 @@ const STRIP_AGE_DAYS = 1;
 const REBUILDABLE = new Set([
   "node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache",
   "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "huggingface",
+  ".pio",
 ]);
 const BUILD_FOLDERS = new Set(["build", "dist", "out", "target"]);
 // A Hugging Face cache keeps each download in a folder named like models--org--name.
@@ -92,9 +93,10 @@ deleted once they are ${BACKUP_MAX_AGE_DAYS} days old.
 
 Whatever else keeps a folder, once its newest file is ${STRIP_AGE_DAYS} day old the prune deletes
 the rebuildable output in it: node_modules and other dependency, framework
-cache, and downloaded model cache folders by name, and build, dist, out, and
-target folders where Git ignores them. A folder with a tracked file or a
-repository of its own inside stays. No source file and no Git work is deleted.
+cache, PlatformIO .pio, and downloaded model cache folders by name, and build,
+dist, out, and target folders where Git ignores them. A folder with a tracked
+file or a repository of its own inside stays. No source file and no Git work
+is deleted.
 prune --dry-run reports it.
 
 clean acts on exactly the path it is given:
@@ -107,8 +109,8 @@ clean acts on exactly the path it is given:
 It refuses any other path, a link, and a missing path. It deletes exactly that
 path, Git checkouts and repositories inside it included, with no check of their
 work and no backup, and removes the entry a deleted linked worktree leaves in its
-main repository so the repository stops listing it. It cannot tell which task a
-folder belongs to. On Windows, a file open in another program stops it before
+main repository. It warns if it cannot check or clear a worktree entry. It
+cannot tell which task a folder belongs to. On Windows, an open file stops it before
 anything changes, and --dry-run skips that test. It exits 0 when done, 1 when a
 delete failed partway, 2 when it refuses the path, and 3 when it deletes nothing
 because something in the path is open elsewhere or cannot be read.
@@ -434,7 +436,10 @@ function gitDirs(checkout) {
   const dirs = git(checkout, ["rev-parse", "--absolute-git-dir", "--git-common-dir"]);
   if (dirs.status !== 0) return null;
   const [gitLine, commonLine] = lines(dirs.out);
-  if (!gitLine || !commonLine) return null;
+  if (!gitLine || !commonLine) {
+    gitTrouble = "Git returned incomplete directory paths";
+    return null;
+  }
   const gitDir = resolve(gitLine);
   const commonDir = resolve(checkout, commonLine);
   return { gitDir, commonDir, linked: norm(gitDir) !== norm(commonDir) };
@@ -677,7 +682,11 @@ function worktreesUnder(path) {
   const worktrees = [];
   for (const checkout of scan.checkouts) {
     const dirs = gitDirs(checkout);
-    if (dirs?.linked && !isSameOrInside(dirs.commonDir, path)) worktrees.push({ repo: dirs.commonDir, entry: dirs.gitDir, path: checkout });
+    if (!dirs) {
+      console.error(`agent-temp: could not check worktree registration for ${checkout}: ${gitTrouble}. A stale entry may remain.`);
+      continue;
+    }
+    if (dirs.linked && !isSameOrInside(dirs.commonDir, path)) worktrees.push({ repo: dirs.commonDir, entry: dirs.gitDir, path: checkout });
   }
   return worktrees;
 }
