@@ -42,7 +42,7 @@ When the prune keeps an old folder, it says which and why, and `new` notes how m
 
 ## Seeing What Is In Temp
 
-`report` shows entries by size, their age and whether the next prune keeps, backs up or deletes each entry. It flags links, task folders over 1 GB and possible stray temp outside the root. For what it strips inside kept folders, run `prune --dry-run --list`. It sizes every file, so on a large root it takes a few minutes. Say so before running it:
+`report` lists the root's entries, biggest first, with each one's size, age, and whether the next prune keeps, backs up or deletes it. It flags links, task folders over 1 GB and possible stray temp outside the root. For what it strips inside kept folders, run `prune --dry-run --list`. It sizes every file, so on a large root it takes a few minutes. Say so before running it:
 
 ```bash
 npx --yes github:LeeorNahum/agent-temp-skill report
@@ -71,7 +71,7 @@ Claude Code puts its scratchpad under the root once `CLAUDE_CODE_TMPDIR` is set 
 
 Use only `clean`, even for one file, clone, worktree or downloaded model. Pruning is a backstop for unfinished cleanup.
 
-Never use `rm`, `rmdir`, `Remove-Item`, `find -delete`, or other shell deletes. They can stall for approval and leave worktrees listed in Git. Never run `git worktree prune` to tidy up. A missing worktree may have moved or be live on another machine. Clean your finished linked worktrees before their clone. `clean` refuses the clone unless it can confirm every registered worktree is included.
+Never use `rm`, `rmdir`, `Remove-Item`, `find -delete`, or other shell deletes. They can stall for approval and leave worktrees listed in Git. Never run `git worktree prune` to tidy up. Report a missing worktree to the user. It may have moved or be live on another machine. Clean your finished linked worktrees before their clone. `clean` refuses the clone unless it can confirm every registered worktree is included.
 
 `clean` deletes exactly what it is given, uncommitted changes and unpushed commits included, and keeps no backup. Move anything worth keeping into the project it belongs to first. Pass it the path, and the same `--root` that `new` was given, if any. Run it from outside the folder it removes, since it cannot delete the folder it runs in:
 
@@ -86,7 +86,7 @@ It acts on exactly the path it is given:
 - A file or folder inside a scratchpad is deleted.
 - A scratchpad itself is emptied for every agent sharing it and left in place.
 
-`clean` refuses other paths with exit code 2. It tries to remove each deleted worktree from its repository's list. Report any stale or unchecked worktree entry it names. An unreadable path or, on Windows, an open file stops deletion with exit code 3. Retry after the file is free. Exit code 1 means a delete failed partway, and the message names what is left. `clean --dry-run` reports what it would delete without the open-file test, and changes nothing. Resolve any failure before finishing or tell the user what remains and where.
+`clean` refuses other paths with exit code 2. It tries to remove each deleted worktree from its repository's list. Report any stale or unchecked worktree entry it names. An unreadable path or, on Windows, an open file stops deletion with exit code 3. Retry once the open file is closed. Exit code 1 means a delete failed partway, and the message names what is left. `clean --dry-run` reports what it would delete without the open-file test, and changes nothing. Resolve any failure before finishing or tell the user what remains and where.
 
 `clean` cannot tell which task a folder belongs to, so give it only your own paths or those explicitly handed over to you. A lock or slot that another tool or script hands out goes back through that tool, and when it has no release command, leave it and tell the user.
 
@@ -103,5 +103,5 @@ Before deleting an old folder, the prune backs up Git work that exists nowhere e
 - Evals and isolated builds go in a per-task folder too. A folder under the home folder inherits the user's own agent skills and settings from its ancestors.
 - Keep no secrets in temp once they are no longer needed. Remove credentials, tokens, and private data with `clean` at that moment. If cleanup fails, tell the user which secret remains and where, never its value.
 - Pruning judges age by the newest file inside a folder, so a running task's folder is safe while it writes files. An old folder holding a Git checkout or repository, at any depth, with work that exists nowhere else, such as uncommitted changes, untracked files that are not ignored, stashes, or commits on no remote, is backed up first, and deleted only once the backup is written and read back. The prune keeps it instead, and says why, when the backup would be over 100 MB, when saving fails, or when a backup could not put the work back as it was. `--help` lists those cases.
-- Whatever keeps the rest of a folder, once its newest file is a day old the prune deletes the rebuildable output in it: `node_modules`, framework build caches such as `.next`, PlatformIO `.pio/build`, ignored build folders, and downloaded model caches. Move hand edits out of generated folders first. `prune --dry-run` reports it.
+- Whatever keeps the rest of a folder, once its newest file is a day old the prune deletes the rebuildable output in it: `node_modules`, framework build caches such as `.next`, PlatformIO `.pio/build`, ignored build folders, and downloaded model caches. Folders holding tracked files or repositories stay. Move hand edits out of generated folders first. `prune --dry-run` reports it.
 - Never change or delete another task's folder or its contents except for paths explicitly handed over to you.

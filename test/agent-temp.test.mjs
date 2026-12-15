@@ -183,11 +183,24 @@ test("clean keeps a repository until its worktrees are included", (t) => {
   const git = repo(main);
   const child = join(root, "linked");
   git("worktree", "add", "-q", "--detach", child);
+  const copy = join(main, "copy");
+  mkdirSync(copy);
+  copyFileSync(join(child, ".git"), join(copy, ".git"));
   for (const flags of [["--dry-run"], []]) {
     const result = spawnSync(process.execPath, [cli, "clean", main, "--root", root, ...flags], { encoding: "utf8", env });
     assert.equal(result.status, 2);
     assert.match(result.stderr, /linked/);
     git("-C", child, "status");
+  }
+  run(root, "clean", copy);
+  const pointer = join(main, ".git", "worktrees", "linked", "gitdir");
+  renameSync(pointer, pointer + ".away");
+  try {
+    const result = spawnSync(process.execPath, [cli, "clean", main, "--root", root], { encoding: "utf8", env });
+    assert.equal(result.status, 3);
+    assert.match(result.stderr, /incomplete or unreadable worktree registration/);
+  } finally {
+    renameSync(pointer + ".away", pointer);
   }
   run(root, "clean", child);
   run(root, "clean", main);
@@ -240,6 +253,10 @@ test("prune preserves the index of a moved worktree but releases a fully include
     }
   }
   age(root);
+  const refusal = spawnSync(process.execPath, [cli, "clean", main, "--root", root], { encoding: "utf8", env });
+  assert.equal(refusal.status, 2);
+  assert.match(refusal.stderr, /missing here/);
+  assert.doesNotMatch(refusal.stderr, /Clean your finished/);
   const { entries } = JSON.parse(run(root, "report", "--json").stdout);
   assert.equal(entries.find((e) => e.path === main).action, "keep");
   assert.equal(entries.find((e) => e.path === pair).action, "delete");

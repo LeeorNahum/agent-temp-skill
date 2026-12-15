@@ -46,7 +46,8 @@ Usage:
       List entries by size, with age and whether the next prune keeps,
       backs up or deletes each entry. For what it strips inside kept folders,
       run prune --dry-run --list. Flag links, task folders over 1 GB and
-      likely stray temp. Sizing every file on a large root takes minutes.
+      likely stray temp outside the root. Sizing every file on a large
+      root takes minutes.
   agent-temp clean <path> [--dry-run] [options]
       Delete one temp file or folder, or empty one Claude Code scratchpad,
       Git work included.
@@ -672,7 +673,7 @@ function registrationIssue(stores, registrations) {
   for (const store of stores) {
     const dir = join(store, "worktrees");
     if (!present(dir)) continue;
-    const unreadable = { store, reason: `has unreadable worktree registrations in ${dir}`, unreadable: true };
+    const unreadable = { store, reason: `has an incomplete or unreadable worktree registration in ${dir}`, unreadable: true };
     try {
       if (!lstatSync(dir).isDirectory()) return unreadable;
       for (const name of readdirSync(dir)) {
@@ -681,6 +682,7 @@ function registrationIssue(stores, registrations) {
         if (!named) return unreadable;
         const checkout = registrations.get(norm(entry));
         if (!checkout || norm(named) !== norm(checkout)) {
+          if (!present(named)) return { store, missing: true, reason: `has a worktree missing here at ${named}. It may have moved or be live on another machine` };
           return { store, reason: `has a registered worktree at ${named} that could not be confirmed inside the folder` };
         }
       }
@@ -727,10 +729,10 @@ function gitfileHint(checkout) {
 
 // The linked worktrees under a path whose repository is outside it, each with
 // the entry it keeps in that repository, so the entry can be cleared once the
-// path is deleted. Null when a part of the path cannot be read.
+// path is deleted. Return the reason if the path must stay.
 function worktreesUnder(path) {
   const scan = findGit(path);
-  if (scan === null) return null;
+  if (scan === null) return { issue: { store: path, reason: "has a part that could not be read", unreadable: true } };
   const worktrees = [];
   const internal = new Map();
   for (const checkout of scan.checkouts) {
@@ -743,10 +745,7 @@ function worktreesUnder(path) {
     if (isSameOrInside(dirs.commonDir, path)) internal.set(norm(dirs.gitDir), checkout);
     else worktrees.push({ repo: dirs.commonDir, entry: dirs.gitDir, path: checkout });
   }
-  const issue = registrationIssue(scan.stores, internal);
-  if (issue?.unreadable) return null;
-  if (issue) fail(`refusing ${path}: ${issue.store} ${issue.reason}. Clean your finished worktrees first.`);
-  return worktrees;
+  return { worktrees, issue: registrationIssue(scan.stores, internal) };
 }
 
 // The folders of rebuildable output in a unit that the prune strips, each with
@@ -1667,8 +1666,12 @@ function clean(root, pathArg, dryRun) {
   };
   // A linked worktree leaves an entry in its main repository, which is cleared
   // after the delete so the repository stops listing it.
-  const worktrees = folder ? worktreesUnder(path) : [];
-  if (worktrees === null) return kept(path, "has a part that could not be read");
+  const { worktrees, issue } = folder ? worktreesUnder(path) : { worktrees: [] };
+  if (issue?.unreadable) return kept(issue.store, issue.reason);
+  if (issue) {
+    const advice = issue.missing ? "Tell the user." : "Clean your finished worktrees first.";
+    fail(`refusing ${path}: ${issue.store} ${issue.reason}. ${advice}`);
+  }
   if (dryRun) {
     console.log(`would ${empty ? "empty" : "delete"} ${path}`);
     return 0;
