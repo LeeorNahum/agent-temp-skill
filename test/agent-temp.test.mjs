@@ -1,14 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, existsSync, linkSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const here = process.env.AGENT_TEMP_TEST_DIR;
-assert.ok(here, "Set AGENT_TEMP_TEST_DIR to your task folder before testing");
 const cli = fileURLToPath(new URL("../scripts/agent-temp.mjs", import.meta.url));
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+
+const override = process.env.AGENT_TEMP_TEST_DIR;
+const here = override ? realpathSync.native(override) :
+  execFileSync(process.execPath, [cli, "new", "agent-temp-tests", "--harness", "node"], { encoding: "utf8", env }).trim();
+if (!override) {
+  test.after(() => {
+    execFileSync(process.execPath, [cli, "clean", here], { env });
+    assert.ok(!existsSync(here), "Suite task folder still exists after clean");
+  });
+}
+const skill = realpathSync.native(fileURLToPath(new URL("../", import.meta.url)));
+const rel = relative(skill, here);
+assert.ok(isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep), "Keep test fixtures outside the skill");
 
 function run(root, ...args) {
   const result = spawnSync(process.execPath, [cli, "--root", root, ...args], { encoding: "utf8", env });
@@ -51,17 +62,21 @@ for (const command of ["clean", "prune"]) {
       renameSync(path, away);
       undo.push(() => {
         if (name === "stale" && repaired) return;
+        if (existsSync(path)) run(root, "clean", path);
         mkdirSync(parent, { recursive: true });
         renameSync(away, path);
       });
     };
     missing(git, "stale");
+    // A recreated directory still lacks the registered worktree.
+    if (command === "clean") mkdirSync(join(task, "stale"));
     missing(git, "locked", task, true);
     missing(git, "offline", root);
     missing(other, "unrelated");
     git("worktree", "add", "-q", "--detach", join(dir, "live"));
     const checkout = join(task, "target");
     git("worktree", "add", "-q", "--detach", checkout);
+    if (command === "clean") git("worktree", "add", "-q", "--detach", join(task, "another"));
     const old = new Date(Date.now() - 16 * 86400000);
     utimesSync(join(checkout, ".git"), old, old);
     if (command === "prune") {
@@ -80,13 +95,25 @@ for (const command of ["clean", "prune"]) {
     copyFileSync(join(checkout, ".git"), join(copy, ".git"));
     run(root, "clean", copy);
     assert.equal(list(git), before);
-    run(root, ...args, "--dry-run");
+    const checkWarning = ({ stderr }) => {
+      if (command !== "clean") return;
+      for (const name of ["stale", "locked"]) {
+        const warnings = stderr.split("\n").filter((line) => line.includes(join(task, name)));
+        assert.equal(warnings.length, 1, stderr);
+        assert.ok(warnings[0].includes(join(dir, "main", ".git")));
+      }
+      assert.ok(!stderr.includes(join(root, "offline")));
+      assert.ok(!stderr.includes(join(task, "unrelated")));
+      assert.ok(!stderr.includes(join(task, "target")));
+      assert.doesNotMatch(stderr, /worktree remove/);
+    };
+    checkWarning(run(root, ...args, "--dry-run"));
     assert.equal(list(git), before);
     assert.ok(existsSync(task));
-    run(root, ...args);
+    checkWarning(run(root, ...args));
     assert.ok(!existsSync(task));
     const after = list(git);
-    assert.doesNotMatch(after, /\/target\r?\n/);
+    assert.doesNotMatch(after, /\/(target|another)\r?\n/);
     assert.match(after, /\/stale\r?\n/);
     git("worktree", "repair", join(dir, "stale-away"));
     assert.match(list(git), /\/stale-away\r?\n/);
@@ -155,7 +182,14 @@ test("report labels junctions and new strips idle output without following them"
   const { root, dir } = sandbox(t);
   const outside = join(dir, "outside");
   mkdirSync(outside);
-  symlinkSync(outside, join(root, "outside-link"), "junction");
+  const link = join(root, "outside-link");
+  symlinkSync(outside, link, "junction");
+  for (const flags of [["--dry-run"], []]) {
+    const result = spawnSync(process.execPath, [cli, "clean", link, "--root", root, ...flags], { encoding: "utf8", env });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /it is a link\. Leave it for the prune\./);
+    assert.ok(existsSync(link) && existsSync(outside));
+  }
   assert.match(run(root, "report").stdout, /outside-link: link, keep/);
   const data = join(outside, "cache");
   writeFileSync(data, "outside");
@@ -291,6 +325,7 @@ test("a refused clean names only the deleted worktree and leaves other registrat
   const clean = () => spawnSync(process.execPath, [cli, "clean", task, "--root", root], { encoding: "utf8", env });
   const refused = clean();
   assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /shell-deleted/);
   const hint = /git --git-dir "([^"]+)" worktree remove "([^"]+)"/.exec(refused.stderr);
   assert.ok(hint, refused.stderr);
   assert.equal(hint[1], join(store, ".git"));

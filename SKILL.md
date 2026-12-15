@@ -71,7 +71,7 @@ Claude Code puts its scratchpad under the root once `CLAUDE_CODE_TMPDIR` is set 
 
 Use only `clean`, even for one file, clone, worktree or downloaded model. Pruning is a backstop for unfinished cleanup.
 
-Never use `rm`, `rmdir`, `Remove-Item`, `find -delete`, or other shell deletes. They can stall for approval and leave worktrees listed in Git. Never run `git worktree prune` to tidy up. A missing worktree may have moved or be live on another machine. If you deleted it yourself and it is still missing, use the command `clean` prints for it. Otherwise, or if it prints no command, tell the user. Clean a clone together with its worktrees or after them. `clean` refuses a clone with a worktree it cannot find inside the path, and says why.
+Never use `rm`, `rmdir`, `Remove-Item`, `find -delete`, or other shell deletes. They can stall for approval and leave worktrees listed in Git. Never run `git worktree prune` to tidy up. A missing worktree may have moved or be live on another machine. If a worktree you made is gone because you shell-deleted it, run the command `clean` prints for it. Otherwise, or if it prints no command, tell the user. Clean a clone together with its worktrees or after them. `clean` refuses a clone with a worktree it cannot find inside the path, and says why.
 
 `clean` deletes exactly what it is given, uncommitted changes and unpushed commits included, and keeps no backup. Move anything worth keeping into the project it belongs to first. Pass it the path, and the same `--root` that `new` was given, if any. Run it from outside the folder it removes, since it cannot delete the folder it runs in:
 

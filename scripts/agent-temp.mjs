@@ -105,9 +105,9 @@ clean acts on exactly the path it is given:
   - a file or folder directly under the root, or inside a folder there, is
     deleted, except the claude or claude-<uid> folder and what it holds, and
     the ${BACKUPS} folder and what it holds
-It refuses any other path, a link, and a missing path. It deletes exactly that
-path, Git checkouts and repositories inside it included, with no check of their
-work and no backup. It refuses a repository unless every registered worktree
+It refuses any other path, a link, and a missing path. Leave links for the
+prune. It deletes the named path, Git checkouts and repositories included,
+without checking their work or making a backup. It refuses a repository unless every registered worktree
 can be confirmed inside the deletion. It removes a deleted worktree from its
 main repository and warns if it cannot check or clear that entry. It
 cannot tell which task a folder belongs to. On Windows, an open file stops it before
@@ -702,22 +702,56 @@ function registrationIssue(stores, registrations) {
   return null;
 }
 
+// Only a checkout whose registration points back to it identifies an
+// outside repository. A copied gitfile cannot do that.
+function ownsRegistration(repo, entry, path) {
+  const dir = join(repo, "worktrees");
+  return norm(dirname(entry)) === norm(dir) && lstatSync(dir).isDirectory() &&
+    norm(registeredCheckout(entry) ?? "") === norm(path);
+}
+
+// Already missing checkouts may have moved or be live elsewhere. Report
+// their registrations, never add them to the deletion list.
+function warnMissingWorktrees(worktrees, target) {
+  const checked = new Set();
+  const linked = new Map(worktrees.map(({ path, entry }) => [norm(path), norm(entry)]));
+  for (const { repo, entry, path } of worktrees) {
+    if (checked.has(norm(repo))) continue;
+    const dir = join(repo, "worktrees");
+    try {
+      if (!ownsRegistration(repo, entry, path)) continue;
+      checked.add(norm(repo));
+      for (const name of readdirSync(dir)) {
+        const sibling = join(dir, name);
+        try {
+          const named = registeredCheckout(sibling);
+          if (named && isSameOrInside(named, target) && linked.get(norm(named)) !== norm(sibling)) {
+            console.error(`agent-temp: leaving the registration in ${repo} for missing worktree ${named}. It may have moved or be live on another machine.`);
+          }
+        } catch {
+          console.error(`agent-temp: could not check worktree registration ${sibling}`);
+        }
+      }
+    } catch {
+      console.error(`agent-temp: could not check worktree registrations in ${dir}`);
+    }
+  }
+}
+
 // Clears the entry each deleted linked worktree leaves in its main repository,
-// and returns the repositories where one is still there. Only that entry goes,
-// and only while it still names the deleted folder, since git worktree prune
+// and returns the paths and repositories where one is still there. Only that
+// entry goes, and only while it still names the deleted folder. Git worktree prune
 // would also clear the entry of a worktree that was moved and can be repaired.
 function clearWorktrees(worktrees) {
   const stale = [];
   for (const { repo, entry, path } of worktrees) {
     if (!existsSync(repo)) continue;
     try {
-      const dir = join(repo, "worktrees");
-      if (norm(dirname(entry)) === norm(dir) && lstatSync(dir).isDirectory() &&
-          norm(registeredCheckout(entry) ?? "") === norm(path) && !present(path) && !present(join(entry, "locked"))) {
+      if (ownsRegistration(repo, entry, path) && !present(path) && !present(join(entry, "locked"))) {
         rmSync(entry, { recursive: true, force: true, maxRetries: 3 });
       }
     } catch {}
-    if (present(entry)) stale.push(repo);
+    if (present(entry)) stale.push({ repo, path });
   }
   return stale;
 }
@@ -1256,7 +1290,7 @@ function prune(root, maxAgeDays, dryRun) {
     }
     result.deleted.push(record);
     result.deletedBytes += record.bytes;
-    if (!dryRun) result.staleWorktreeEntries.push(...clearWorktrees(worktrees));
+    if (!dryRun) result.staleWorktreeEntries.push(...clearWorktrees(worktrees).map(({ repo }) => repo));
   }
   result.freedBytes = result.deletedBytes - result.backupBytes + result.strippedBytes;
   return result;
@@ -1631,7 +1665,7 @@ function cleanTarget(root, pathArg) {
   } catch (error) {
     fail(error.code === "ENOENT" ? `refusing ${written}: it does not exist` : `refusing ${written}: it could not be read (${error.code})`);
   }
-  if (stat.isSymbolicLink()) fail(`refusing ${written}: it is a link, name the file or folder itself`);
+  if (stat.isSymbolicLink()) fail(`refusing ${written}: it is a link. Leave it for the prune.`);
   if (!stat.isDirectory() && !stat.isFile()) fail(`refusing ${written}: it is not a file or folder`);
   // Where the path really leads decides, so a link above it cannot carry clean
   // outside the root.
@@ -1686,10 +1720,11 @@ function clean(root, pathArg, dryRun) {
       const inside = isSameOrInside(issue.named, path) && isSameOrInside(issue.resolved, path);
       advice = issue.locked || !inside || !safe
         ? "Tell the user."
-        : `Only if you deleted this worktree yourself and it is still missing, run git --git-dir "${issue.store}" worktree remove "${issue.named}" to drop that entry alone, then retry clean. Otherwise tell the user.`;
+        : `If you made this worktree and it is gone because you shell-deleted it, run git --git-dir "${issue.store}" worktree remove "${issue.named}" to drop that entry alone, then retry clean. Otherwise tell the user.`;
     }
     fail(`refusing ${path}: ${issue.store} ${issue.reason}. ${advice}`);
   }
+  warnMissingWorktrees(worktrees, path);
   if (dryRun) {
     console.log(`would ${empty ? "empty" : "delete"} ${path}`);
     return 0;
@@ -1732,7 +1767,7 @@ function clean(root, pathArg, dryRun) {
   }
   // Only after a full delete, since a worktree left in the tombstone still
   // needs its entry.
-  for (const repo of clearWorktrees(worktrees)) console.error(`agent-temp: could not clear the stale worktree entry in ${repo}`);
+  for (const { repo, path: checkout } of clearWorktrees(worktrees)) console.error(`agent-temp: could not clear the stale worktree entry in ${repo} for ${checkout}`);
   console.log(`${empty ? "emptied" : "deleted"} ${path}`);
   return 0;
 }
