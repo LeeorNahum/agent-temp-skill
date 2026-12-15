@@ -80,9 +80,11 @@ npx --yes github:LeeorNahum/agent-temp-skill clean "<path>"
 node scripts/agent-temp.mjs clean "<path>"
 ```
 
+It acts on exactly the path it is given:
+
 - A file or folder directly under the root, or inside a folder there, is deleted, except the `claude` or `claude-<uid>` folder, the `expiring-backups` folder, and what they hold.
 - A file or folder inside a scratchpad is deleted.
-- Passing a scratchpad itself would empty it for everyone.
+- A scratchpad itself is emptied for every agent sharing it and left in place.
 
 `clean` refuses other paths with exit code 2. It removes each deleted worktree from its repository's list. Report any stale or unchecked worktree entry it names. On Windows, a file in the path that is open in another program, or a part it cannot read, makes it delete nothing and exit with 3. Retry after the file is free. Exit code 1 means a delete failed partway, and the message names what is left. `clean --dry-run` reports what it would delete without the open-file test, and changes nothing. Resolve any failure before finishing or tell the user what remains and where.
 
