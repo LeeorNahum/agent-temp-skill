@@ -107,13 +107,14 @@ clean acts on exactly the path it is given:
     the ${BACKUPS} folder and what it holds
 It refuses any other path, a link, and a missing path. Leave links for the
 prune. It deletes the named path, Git checkouts and repositories included,
-without checking their work or making a backup. It refuses a repository unless every registered worktree
-can be confirmed inside the deletion. It removes a deleted worktree from its
-main repository and warns if it cannot check or clear that entry. It
-cannot tell which task a folder belongs to. On Windows, an open file stops it before
-anything changes, and --dry-run skips that test. It exits 0 when done, 1 when a
-delete failed partway, 2 when it refuses the path, and 3 when it deletes nothing
-because something in the path is open elsewhere or cannot be read.
+without checking their work or making a backup. It refuses a repository unless
+every registered worktree can be confirmed inside the deletion. It removes a
+deleted worktree from its main repository and warns if it cannot check or
+clear that entry. It cannot tell which task a folder belongs to. On Windows,
+an open file stops it before anything changes, and --dry-run skips that test.
+It exits 0 when done, 1 when a delete failed partway, 2 when it refuses the
+path, and 3 when it deletes nothing because something in the path is open
+elsewhere or cannot be read.
 `;
 
 function fail(message) {

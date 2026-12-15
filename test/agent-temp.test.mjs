@@ -31,8 +31,16 @@ function sandbox(t) {
   const dir = mkdtempSync(join(here, "fixture-"));
   const undo = [];
   t.after(() => {
-    for (const restore of undo) restore();
+    const failures = [];
+    for (const restore of undo) {
+      try {
+        restore();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
     run(here, "clean", dir);
+    if (failures.length) throw new AggregateError(failures, "Failed to restore test fixtures");
   });
   const root = join(dir, "root");
   mkdirSync(root);
