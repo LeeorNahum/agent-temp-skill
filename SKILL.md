@@ -9,7 +9,7 @@ metadata:
 
 # Agent Temp
 
-For scratch space or a scratchpad, use one task folder under the root. Reuse it across retries. Run `clean` on your own temp as soon as it is no longer needed. Before finishing, even after failure, check what remains. If someone still needs files, hand over their paths. Agree who will run `clean` and give that person the task folder path too. Otherwise run `clean` on your task folder, never the scratchpad itself.
+For scratch space or a scratchpad, use one task folder under the root. Reuse it across retries. Run `clean` on your own temp as soon as it is no longer needed. Before finishing, even after failure, check what remains. If someone still needs files, hand over their paths. Name who will run `clean` and give that person the task folder path too. Otherwise run `clean` on your task folder, never the scratchpad itself.
 
 | System | Root |
 | --- | --- |
@@ -29,7 +29,7 @@ node scripts/agent-temp.mjs new "<short task label>" --harness "<harness name>"
 
 The first command runs from the public repository when the skill came without local files. The second runs the installed copy from the directory holding this SKILL.md and works offline. `--harness` is optional and names the product running the agent, in lowercase.
 
-When the placement table below calls for a scratchpad, run `prune` instead of `new` and create your own subfolder there, and keep its path for `clean`.
+When the harness already gives the session a scratchpad under the root, as the table in Where Each Harness Puts Temp says, run `prune` instead of `new`, create your own subfolder in the scratchpad, and keep its path for `clean`.
 
 ```bash
 npx --yes github:LeeorNahum/agent-temp-skill prune
