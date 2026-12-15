@@ -108,9 +108,10 @@ clean acts on exactly the path it is given:
 It refuses any other path, a link, and a missing path. Leave links for the
 prune. It deletes the named path, Git checkouts and repositories included,
 without checking their work or making a backup. It refuses a repository unless
-every registered worktree can be confirmed inside the deletion. It removes a
-deleted worktree from its main repository and warns if it cannot check or
-clear that entry. It cannot tell which task a folder belongs to. On Windows,
+every registered worktree can be confirmed inside the deletion. It removes
+each worktree it deletes from its main repository's list, keeps the entry of
+one already missing, and warns about that entry or one it cannot check or
+clear. It cannot tell which task a folder belongs to. On Windows,
 an open file stops it before anything changes, and --dry-run skips that test.
 It exits 0 when done, 1 when a delete failed partway, 2 when it refuses the
 path, and 3 when it deletes nothing because something in the path is open
@@ -727,7 +728,7 @@ function warnMissingWorktrees(worktrees, target) {
         try {
           const named = registeredCheckout(sibling);
           if (named && isSameOrInside(named, target) && linked.get(norm(named)) !== norm(sibling)) {
-            console.error(`agent-temp: leaving the registration in ${repo} for missing worktree ${named}. It may have moved or be live on another machine.`);
+            console.error(`agent-temp: leaving the worktree entry in ${repo} for missing worktree ${named}. It may have moved or be live on another machine. Tell the user.`);
           }
         } catch {
           console.error(`agent-temp: could not check worktree registration ${sibling}`);

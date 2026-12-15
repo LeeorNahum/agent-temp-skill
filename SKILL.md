@@ -86,7 +86,7 @@ It acts on exactly the path it is given:
 - A file or folder inside a scratchpad is deleted.
 - A scratchpad itself is emptied for every agent sharing it and left in place.
 
-`clean` refuses other paths with exit code 2. It tries to remove each deleted worktree from its repository's list. Report any stale or unchecked worktree entry it names. An unreadable path or, on Windows, an open file stops deletion with exit code 3. Retry once the open file is closed. Exit code 1 means a delete failed partway, and the message names what is left. `clean --dry-run` reports what it would delete without the open-file test, and changes nothing. Resolve any failure before finishing or tell the user what remains and where.
+`clean` refuses other paths with exit code 2. It tries to remove each worktree it deletes from its repository's list. Report any stale or unchecked worktree entry it names. An unreadable path or, on Windows, an open file stops deletion with exit code 3. Retry once the open file is closed. Exit code 1 means a delete failed partway, and the message names what is left. `clean --dry-run` reports what it would delete without the open-file test, and changes nothing. Resolve any failure before finishing or tell the user what remains and where.
 
 `clean` cannot tell which task a folder belongs to, so give it only your own paths or those explicitly handed over to you. A lock or slot that another tool or script hands out goes back through that tool, and when it has no release command, leave it and tell the user.
 
