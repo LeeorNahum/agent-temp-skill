@@ -1,6 +1,6 @@
 {
   "name": "agent-temp",
-  "version": "3.1.0",
+  "version": "4.0.0",
   "description": "Creates per-task temp folders under one root, deletes the one temp file or folder it is given, prunes what has gone stale after backing up Git work that exists nowhere else and strips rebuildable output from idle folders, and reports what the root holds.",
   "type": "module",
   "bin": {

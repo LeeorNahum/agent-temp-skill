@@ -19,6 +19,7 @@ const BACKUP_MAX_AGE_DAYS = 60;
 const BACKUP_MAX_BYTES = 100_000_000;
 // How many entries report lists one by one before it sums up the rest.
 const REPORT_LINES = 25;
+const LARGE_BYTES = 1_000_000_000;
 // A folder whose newest file is this old loses its rebuildable output, whatever
 // else keeps the folder. Output is a folder a reinstall, rebuild, or download
 // recreates: dependencies, framework caches, and downloaded model caches by
@@ -28,7 +29,6 @@ const STRIP_AGE_DAYS = 1;
 const REBUILDABLE = new Set([
   "node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache",
   "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "huggingface",
-  ".pio",
 ]);
 const BUILD_FOLDERS = new Set(["build", "dist", "out", "target"]);
 // A Hugging Face cache keeps each download in a folder named like models--org--name.
@@ -43,11 +43,10 @@ Usage:
       Delete what has gone untouched for the age limit, backing up Git work
       that exists nowhere else first, and print a summary.
   agent-temp report [--list] [--json] [options]
-      List the root's entries, biggest first, with each one's size, age, and
-      what the next prune will do to it, and name folders outside the root
-      that look like agent temp. It sizes every file, so on a large root it
-      takes minutes. The strip of rebuildable output from kept folders is
-      shown by prune --dry-run, not here.
+      List entries by size, with age and whether the next prune keeps,
+      backs up or deletes each entry. For what it strips inside kept folders,
+      run prune --dry-run --list. Flag links, task folders over 1 GB and
+      likely stray temp. Sizing every file on a large root takes minutes.
   agent-temp clean <path> [--dry-run] [options]
       Delete one temp file or folder, or empty one Claude Code scratchpad,
       Git work included.
@@ -87,16 +86,15 @@ repository's own config, files marked assume-unchanged, files marked
 skip-worktree that are present, unresolved merge conflicts, files marked
 intent-to-add, a merge, rebase, cherry-pick, revert, or bisect in progress, a
 submodule checked out at a commit its parent does not record, a locked
-worktree, a linked worktree outside the folder, or a Git folder whose working
+worktree, a registered worktree missing or outside the folder, or a Git folder whose working
 tree was not inspected. Backups are
 deleted once they are ${BACKUP_MAX_AGE_DAYS} days old.
 
 Whatever else keeps a folder, once its newest file is ${STRIP_AGE_DAYS} day old the prune deletes
 the rebuildable output in it: node_modules and other dependency, framework
-cache, PlatformIO .pio, and downloaded model cache folders by name, and build,
-dist, out, and target folders where Git ignores them. A folder with a tracked
-file or a repository of its own inside stays. No source file and no Git work
-is deleted.
+cache, and downloaded model cache folders by name, PlatformIO .pio/build,
+and build, dist, out, and target folders where Git ignores them. A folder
+with a tracked file or a repository of its own inside stays.
 prune --dry-run reports it.
 
 clean acts on exactly the path it is given:
@@ -108,8 +106,9 @@ clean acts on exactly the path it is given:
     the ${BACKUPS} folder and what it holds
 It refuses any other path, a link, and a missing path. It deletes exactly that
 path, Git checkouts and repositories inside it included, with no check of their
-work and no backup, and removes the entry a deleted linked worktree leaves in its
-main repository. It warns if it cannot check or clear a worktree entry. It
+work and no backup. It refuses a repository unless every registered worktree
+can be confirmed inside the deletion. It removes a deleted worktree from its
+main repository and warns if it cannot check or clear that entry. It
 cannot tell which task a folder belongs to. On Windows, an open file stops it before
 anything changes, and --dry-run skips that test. It exits 0 when done, 1 when a
 delete failed partway, 2 when it refuses the path, and 3 when it deletes nothing
@@ -341,12 +340,14 @@ function* units(root) {
       else if (isFolder && level === "holder") yield* visit(path, "project");
       else {
         const kind = level === "bundled" ? "version" : level === "backups" ? "backup" : "entry";
-        yield { path, stat, isFolder, kind, loose: level === "root" && !isFolder };
+        yield { path, stat, isFolder, kind, loose: level === "root" && stat.isFile() };
       }
     }
   }
   yield* visit(root, "root");
 }
+
+const taskFolder = (unit) => unit.isFolder && unit.kind === "entry";
 
 // Git runs with no inherited GIT_ variables, so nothing from the caller can point
 // it at another repository, and discovery stops at the folder it is run in. No
@@ -461,6 +462,7 @@ function inspectCheckout(checkout, unit, used, found, note) {
   if (!dirs) return note(checkout, failedInspection(), true);
   const { gitDir, commonDir, linked } = dirs;
   used.add(norm(gitDir));
+  if (linked) found.registrations.set(norm(gitDir), checkout);
   used.add(norm(commonDir));
   if (!linked) found.mains.set(norm(commonDir), checkout);
   const tree = { checkout, gitDir, commonDir, linked, staged: false, files: [], links: [], deleted: [], ownRefs: [], bundleRevs: [] };
@@ -628,7 +630,7 @@ function inspectStore(store, unit, used, found, note) {
 function inspectGit(unit) {
   // mains maps a repository's Git folder to its main working tree, which Git
   // does not record when the two are kept apart.
-  const found = { keep: null, trees: [], repos: [], worktrees: [], mains: new Map() };
+  const found = { keep: null, trees: [], repos: [], worktrees: [], mains: new Map(), registrations: new Map() };
   const note = (at, reason, unsaveable) => {
     if (unsaveable) found.keep ??= { at, reason };
     return unsaveable;
@@ -649,8 +651,44 @@ function inspectGit(unit) {
   }
   const used = new Set();
   for (const checkout of checkouts) if (inspectCheckout(checkout, unit, used, found, note)) return found;
+  const issue = registrationIssue(stores, found.registrations);
+  if (issue) return note(issue.store, issue.reason, true), found;
   for (const store of stores) if (inspectStore(store, unit, used, found, note)) return found;
   return found;
+}
+
+// Git may record this path relative to the registration. Never follow a
+// link in place of the registration or its gitdir file.
+function registeredCheckout(entry) {
+  const file = join(entry, "gitdir");
+  if (!lstatSync(entry).isDirectory() || !lstatSync(file).isFile()) return null;
+  const named = resolve(entry, readFileSync(file, "utf8").trimEnd());
+  return sameName(basename(named), ".git") ? dirname(named) : null;
+}
+
+// A missing checkout can still be alive elsewhere. Before removing its
+// repository, match both ends, even for clean trees that need no backup.
+function registrationIssue(stores, registrations) {
+  for (const store of stores) {
+    const dir = join(store, "worktrees");
+    if (!present(dir)) continue;
+    const unreadable = { store, reason: `has unreadable worktree registrations in ${dir}`, unreadable: true };
+    try {
+      if (!lstatSync(dir).isDirectory()) return unreadable;
+      for (const name of readdirSync(dir)) {
+        const entry = join(dir, name);
+        const named = registeredCheckout(entry);
+        if (!named) return unreadable;
+        const checkout = registrations.get(norm(entry));
+        if (!checkout || norm(named) !== norm(checkout)) {
+          return { store, reason: `has a registered worktree at ${named} that could not be confirmed inside the folder` };
+        }
+      }
+    } catch {
+      return unreadable;
+    }
+  }
+  return null;
 }
 
 // Clears the entry each deleted linked worktree leaves in its main repository,
@@ -662,15 +700,29 @@ function clearWorktrees(worktrees) {
   for (const { repo, entry, path } of worktrees) {
     if (!existsSync(repo)) continue;
     try {
-      // Git may record this path relative to the entry.
-      const named = resolve(entry, readFileSync(join(entry, "gitdir"), "utf8").trim());
-      if (isSameOrInside(entry, join(repo, "worktrees")) && norm(dirname(named)) === norm(path) && !present(path) && !present(join(entry, "locked"))) {
+      const dir = join(repo, "worktrees");
+      if (norm(dirname(entry)) === norm(dir) && lstatSync(dir).isDirectory() &&
+          norm(registeredCheckout(entry) ?? "") === norm(path) && !present(path) && !present(join(entry, "locked"))) {
         rmSync(entry, { recursive: true, force: true, maxRetries: 3 });
       }
     } catch {}
     if (present(entry)) stale.push(repo);
   }
   return stale;
+}
+
+// Git may be unavailable. A gitfile can still point the caller to the
+// registration, but its contents alone never authorize deleting one.
+function gitfileHint(checkout) {
+  const file = join(checkout, ".git");
+  try {
+    const stat = lstatSync(file);
+    if (stat.isFile() && stat.size < 8192) {
+      const target = /^gitdir: (.+?)[\r\n]*$/.exec(readFileSync(file, "utf8"));
+      if (target) return ` (.git points to ${resolve(checkout, target[1])})`;
+    }
+  } catch {}
+  return "";
 }
 
 // The linked worktrees under a path whose repository is outside it, each with
@@ -680,14 +732,20 @@ function worktreesUnder(path) {
   const scan = findGit(path);
   if (scan === null) return null;
   const worktrees = [];
+  const internal = new Map();
   for (const checkout of scan.checkouts) {
     const dirs = gitDirs(checkout);
     if (!dirs) {
-      console.error(`agent-temp: could not check worktree registration for ${checkout}: ${gitTrouble}. A stale entry may remain.`);
+      console.error(`agent-temp: could not check worktree registration for ${checkout}${gitfileHint(checkout)}: ${gitTrouble}. A stale entry may remain.`);
       continue;
     }
-    if (dirs.linked && !isSameOrInside(dirs.commonDir, path)) worktrees.push({ repo: dirs.commonDir, entry: dirs.gitDir, path: checkout });
+    if (!dirs.linked) continue;
+    if (isSameOrInside(dirs.commonDir, path)) internal.set(norm(dirs.gitDir), checkout);
+    else worktrees.push({ repo: dirs.commonDir, entry: dirs.gitDir, path: checkout });
   }
+  const issue = registrationIssue(scan.stores, internal);
+  if (issue?.unreadable) return null;
+  if (issue) fail(`refusing ${path}: ${issue.store} ${issue.reason}. Clean your finished worktrees first.`);
   return worktrees;
 }
 
@@ -722,8 +780,10 @@ function rebuildableOutput(unit) {
         return null;
       }
       if (!s.isDirectory() || s.isSymbolicLink()) continue;
-      const byName = named(REBUILDABLE, name) || MODEL_CACHE.test(name);
-      const build = named(BUILD_FOLDERS, name);
+      const pio = sameName(basename(dir), ".pio");
+      if (pio && sameName(name, "libdeps")) continue;
+      const byName = named(REBUILDABLE, name) || MODEL_CACHE.test(name) || (pio && sameName(name, "build"));
+      const build = !byName && named(BUILD_FOLDERS, name);
       if (!byName && !build) {
         stack.push({ dir: full, repo });
         continue;
@@ -1125,7 +1185,7 @@ function prune(root, maxAgeDays, dryRun) {
   for (const unit of units(root)) {
     const limit = unit.kind === "backup" ? BACKUP_MAX_AGE_DAYS : maxAgeDays;
     const old = measureIfOld(unit.path, unit.stat, (mtime) => (now - mtime) / DAY_MS <= limit);
-    const strippable = unit.isFolder && unit.kind === "entry";
+    const strippable = taskFolder(unit);
     if (old === null || old === UNREAD) {
       result.kept++;
       if (old === UNREAD) result.unreadable.push({ path: unit.path });
@@ -1145,7 +1205,7 @@ function prune(root, maxAgeDays, dryRun) {
       if (strip && strippable) stripUnit(unit, dryRun, result);
     };
     let worktrees = [];
-    if (unit.isFolder && unit.kind === "entry") {
+    if (strippable) {
       const judged = judgeFolder(unit.path);
       if (judged.action === "keep") {
         keep(judged.at, judged.reason);
@@ -1210,11 +1270,17 @@ function size(bytes) {
 
 const under = (root, path) => (isSameOrInside(path, root) ? relative(root, path) || "." : path);
 
+function spaceChange(result) {
+  const net = result.deletedBytes - result.backupBytes;
+  const about = result.dryRun ? "about " : "";
+  return net < 0 ? `using ${about}${size(-net)} more` : `freeing ${about}${size(net)}`;
+}
+
 // One line for the prune that new runs, or nothing when nothing was old.
 function pruneLine(result) {
   const parts = [];
   const backedUp = result.deleted.filter((item) => item.backup).length;
-  if (result.deleted.length) parts.push(`deleted ${count(result.deleted.length, "old entry", "old entries")}, freeing ${size(result.deletedBytes - result.backupBytes)}`);
+  if (result.deleted.length) parts.push(`deleted ${count(result.deleted.length, "old entry", "old entries")}, ${spaceChange(result)}`);
   if (result.stripped.length) parts.push(`stripped rebuildable output from ${count(result.stripped.length, "folder")}, freeing ${size(result.strippedBytes)}`);
   if (result.stripFailed.length) parts.push(`could not strip ${count(result.stripFailed.length, "folder")}`);
   if (backedUp) parts.push(`backed up ${count(backedUp, "of them", "of them")} first`);
@@ -1243,11 +1309,12 @@ function printPrune(result, list) {
   if (result.deleted.length) {
     const about = dryRun ? "about " : "";
     console.log(
-      `${dryRun ? "Would delete" : "Deleted"} ${count(result.deleted.length, "old entry", "old entries")}, freeing ${about}${size(result.deletedBytes - result.backupBytes)}` +
+      `${dryRun ? "Would delete" : "Deleted"} ${count(result.deleted.length, "old entry", "old entries")}, ${spaceChange(result)}` +
         (backups.length ? ` after ${about}${size(result.backupBytes)} of backups.` : "."),
     );
     // Each backed-up entry has a line of its own below.
-    const shown = list ? result.deleted : result.deleted.filter((entry) => entry.backupBytes === undefined).sort((a, b) => b.bytes - a.bytes).slice(0, 5);
+    const plain = result.deleted.filter((entry) => entry.backupBytes === undefined);
+    const shown = list ? plain : plain.sort((a, b) => b.bytes - a.bytes).slice(0, 5);
     if (!list && shown.length) console.log(backups.length ? "Biggest deleted without a backup:" : "Biggest:");
     for (const entry of shown) console.log(`  ${item(entry)}`);
   }
@@ -1449,6 +1516,8 @@ function judgePool(threads) {
   };
 }
 
+const largeTask = (unit) => taskFolder(unit) && !unit.unreadable && unit.bytes > LARGE_BYTES;
+
 // Returns the report's text.
 async function report(root, maxAgeDays, list, json) {
   console.error(`agent-temp: sizing every file under ${root}. On a large root this takes a few minutes.`);
@@ -1484,13 +1553,15 @@ async function report(root, maxAgeDays, list, json) {
   const sum = (items, field = "bytes") => items.reduce((total, unit) => total + unit[field], 0);
   const asJson = (unit) => ({
     path: unit.path, bytes: unit.bytes, files: unit.files, ageDays: unit.ageDays, action: unit.action,
+    ...(unit.stat.isSymbolicLink() && { link: true }),
+    ...(largeTask(unit) && { large: true }),
     ...(unit.reason && { at: unit.at ?? unit.path, reason: unit.reason }),
     ...(unit.backupBytes !== undefined && { backupBytes: unit.backupBytes }),
   });
   if (json) {
     print(JSON.stringify({
       root, maxAgeDays, backupMaxAgeDays: BACKUP_MAX_AGE_DAYS, bytes: sum(entries), files: sum(entries, "files"),
-      entries: entries.map(asJson), strays,
+      actionScope: "whole entries", entries: entries.map(asJson), strays,
     }, null, 2));
     return `${out.join("\n")}\n`;
   }
@@ -1507,15 +1578,17 @@ async function report(root, maxAgeDays, list, json) {
   };
   print(`${root}: ${size(sum(entries))} in ${count(sum(entries, "files"), "file")} and ${count(entries.length, "entry", "entries")}. Age limit ${days(maxAgeDays)}, backups ${days(BACKUP_MAX_AGE_DAYS)}.`);
   print("");
-  // Old entries the prune keeps or backs up always show. Loose files at the top,
+  // Links, large tasks and old entries the prune keeps or backs up always show. Loose files at the top,
   // which programs pointed at the root leave there, are one line, and so is the
   // rest past the biggest.
   const loose = list ? [] : entries.filter((unit) => unit.loose && unit.action !== "backup" && !unit.reason);
   const rest = entries.filter((unit) => !loose.includes(unit));
-  const shown = list ? rest : rest.filter((unit, i) => i < REPORT_LINES || unit.action === "backup" || unit.reason);
+  const shown = list ? rest : rest.filter((unit, i) => i < REPORT_LINES || unit.stat.isSymbolicLink() || largeTask(unit) || unit.action === "backup" || unit.reason);
   const hidden = rest.filter((unit) => !shown.includes(unit));
   for (const unit of shown) {
-    print(unit.unreadable ? `${"unknown".padStart(8)}  ${"unknown".padEnd(9)} ${under(root, unit.path)}: ${what(unit)}` : line(unit.bytes, days(unit.ageDays), `${under(root, unit.path)}: ${what(unit)}`));
+    const label = unit.stat.isSymbolicLink() ? "link, " : largeTask(unit) ? "over 1 GB, " : "";
+    const text = `${under(root, unit.path)}: ${label}${what(unit)}`;
+    print(unit.unreadable ? `${"unknown".padStart(8)}  ${"unknown".padEnd(9)} ${text}` : line(unit.bytes, days(unit.ageDays), text));
   }
   if (loose.length) print(line(sum(loose), "", `${count(loose.length, "loose file")} at the top: ${tally(loose)}`));
   if (hidden.length) print(line(sum(hidden), "", `${count(hidden.length, "smaller entry", "smaller entries")}: ${tally(hidden)}`));
@@ -1525,7 +1598,8 @@ async function report(root, maxAgeDays, list, json) {
       `The next prune deletes ${count(toDelete.length, "entry", "entries")}, ${size(sum(toDelete))}` +
         (backups.length ? `, backing up ${count(backups.length, "of them", "of them")} first, about ${size(sum(backups, "backupBytes"))}.` : "."),
     );
-  } else print("The next prune deletes nothing.");
+  } else print("The next prune deletes no whole entries.");
+  if (!gitRoot && entries.some((unit) => taskFolder(unit) && unit.action === "keep")) print("For what it strips inside kept folders, run prune --dry-run --list.");
   if (keptOld.length) print(`It keeps ${count(keptOld.length, "old entry", "old entries")}, each listed above with why.`);
   if (strays.length) {
     print("");
@@ -1680,11 +1754,15 @@ if (!isMainThread) {
   const root = checkedRoot(flags.root);
   const maxAgeDays = parseAge(flags["max-age-days"]);
 
+  const warnMissingRoot = () => {
+    if (flags.root && !present(root)) console.error(`agent-temp: root does not exist: ${root}`);
+  };
   if (command === "root") {
     console.log(root);
   } else if (command === "prune") {
     if (rest.length) fail("prune takes no positional arguments");
     refuse("prune", ["harness", "no-prune"]);
+    warnMissingRoot();
     const result = prune(root, maxAgeDays, Boolean(flags["dry-run"]));
     if (flags.json) console.log(JSON.stringify(result, null, 2));
     else printPrune(result, Boolean(flags.list));
@@ -1702,6 +1780,7 @@ if (!isMainThread) {
       });
       process.exit(child.status ?? 1);
     }
+    warnMissingRoot();
     const text = await report(root, maxAgeDays, Boolean(flags.list), Boolean(flags.json));
     // A drive that never answered the stray check would otherwise hold the process
     // open, so the process exits once the text is written out.
