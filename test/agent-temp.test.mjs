@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, renameSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -256,7 +256,8 @@ test("prune preserves the index of a moved worktree but releases a fully include
   const refusal = spawnSync(process.execPath, [cli, "clean", main, "--root", root], { encoding: "utf8", env });
   assert.equal(refusal.status, 2);
   assert.match(refusal.stderr, /missing here/);
-  assert.doesNotMatch(refusal.stderr, /Clean your finished/);
+  assert.doesNotMatch(refusal.stderr, /Clean your finished|worktree remove/);
+  assert.match(refusal.stderr, /Tell the user/);
   const { entries } = JSON.parse(run(root, "report", "--json").stdout);
   assert.equal(entries.find((e) => e.path === main).action, "keep");
   assert.equal(entries.find((e) => e.path === pair).action, "delete");
@@ -266,5 +267,72 @@ test("prune preserves the index of a moved worktree but releases a fully include
     assert.equal(result.deleted[0].path, pair);
     assert.equal(existsSync(pair), !!flags.length);
     assert.equal(git("-C", moved, "show", ":edit"), "staged");
+  }
+});
+
+test("a refused clean names only the deleted worktree and leaves other registrations intact", (t) => {
+  const { dir, root, undo } = sandbox(t);
+  const task = join(root, "test's task");
+  mkdirSync(task);
+  const store = join(task, "clone");
+  const git = repo(store);
+  const deleted = join(task, "deleted worktree");
+  const moved = join(task, "moved");
+  git("worktree", "add", "-q", "--detach", deleted);
+  git("worktree", "add", "-q", "--detach", moved);
+  // Reproduce a checkout deleted by hand before clean ran.
+  rmSync(deleted, { recursive: true });
+  // If the assertion fails, leave no orphaned registration in the fixture.
+  undo.push(() => {
+    if (existsSync(store) && git("worktree", "list", "--porcelain").includes("/deleted worktree")) {
+      git("worktree", "remove", deleted);
+    }
+  });
+  const clean = () => spawnSync(process.execPath, [cli, "clean", task, "--root", root], { encoding: "utf8", env });
+  const refused = clean();
+  assert.equal(refused.status, 2);
+  const hint = /git --git-dir "([^"]+)" worktree remove "([^"]+)"/.exec(refused.stderr);
+  assert.ok(hint, refused.stderr);
+  assert.equal(hint[1], join(store, ".git"));
+  assert.equal(hint[2], deleted);
+  const away = join(dir, "moved-away");
+  renameSync(moved, away);
+  undo.push(() => renameSync(away, moved));
+  execFileSync("git", ["--git-dir", hint[1], "worktree", "remove", hint[2]], { env });
+  const remaining = clean();
+  assert.equal(remaining.status, 2);
+  assert.ok(remaining.stderr.includes(moved));
+  assert.ok(!remaining.stderr.includes(deleted));
+  git("-C", away, "status");
+  renameSync(away, moved);
+  undo.pop();
+  assert.equal(clean().status, 0);
+  assert.ok(!existsSync(task));
+});
+
+test("clean gives no removal command for two registrations at the same missing path", (t) => {
+  const { root, dir, undo } = sandbox(t);
+  const main = join(root, "main");
+  const git = repo(main);
+  const first = join(root, "first");
+  const second = join(root, "second");
+  for (const path of [first, second]) git("worktree", "add", "-q", "--detach", path);
+  writeFileSync(join(first, "edit"), "staged");
+  git("-C", first, "add", "edit");
+  writeFileSync(join(first, "edit"), "different");
+  const away = join(dir, "away");
+  renameSync(first, away);
+  undo.push(() => renameSync(away, first));
+  const pointer = join(main, ".git", "worktrees", "second", "gitdir");
+  const original = join(dir, "gitdir.saved");
+  renameSync(pointer, original);
+  copyFileSync(join(main, ".git", "worktrees", "first", "gitdir"), pointer);
+  undo.push(() => copyFileSync(original, pointer));
+  for (const flags of [["--dry-run"], []]) {
+    const result = spawnSync(process.execPath, [cli, "clean", main, "--root", root, ...flags], { encoding: "utf8", env });
+    assert.equal(result.status, 2);
+    assert.doesNotMatch(result.stderr, /worktree remove/);
+    assert.match(result.stderr, /multiple registrations/);
+    assert.equal(git("-C", away, "show", ":edit"), "staged");
   }
 });

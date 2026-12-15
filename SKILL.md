@@ -42,7 +42,7 @@ When the prune keeps an old folder, it says which and why, and `new` notes how m
 
 ## Seeing What Is In Temp
 
-`report` lists the root's entries, biggest first, with each one's size, age, and whether the next prune keeps, backs up or deletes it. It flags links, task folders over 1 GB and possible stray temp outside the root. For what it strips inside kept folders, run `prune --dry-run --list`. It sizes every file, so on a large root it takes a few minutes. Say so before running it:
+`report` lists the root's entries, biggest first, with each one's size, age, and whether the next prune keeps, backs up or deletes it. It also names possible stray temp outside the root. For what it strips inside kept folders, run `prune --dry-run --list`. It sizes every file, so on a large root it takes a few minutes. Say so before running it:
 
 ```bash
 npx --yes github:LeeorNahum/agent-temp-skill report
@@ -71,7 +71,7 @@ Claude Code puts its scratchpad under the root once `CLAUDE_CODE_TMPDIR` is set 
 
 Use only `clean`, even for one file, clone, worktree or downloaded model. Pruning is a backstop for unfinished cleanup.
 
-Never use `rm`, `rmdir`, `Remove-Item`, `find -delete`, or other shell deletes. They can stall for approval and leave worktrees listed in Git. Never run `git worktree prune` to tidy up. Report a missing worktree to the user. It may have moved or be live on another machine. Clean your finished linked worktrees before their clone. `clean` refuses the clone unless it can confirm every registered worktree is included.
+Never use `rm`, `rmdir`, `Remove-Item`, `find -delete`, or other shell deletes. They can stall for approval and leave worktrees listed in Git. Never run `git worktree prune` to tidy up. A missing worktree may have moved or be live on another machine. If you deleted it yourself and it is still missing, use the command `clean` prints for it. Otherwise, or if it prints no command, tell the user. Clean a clone together with its worktrees or after them. `clean` refuses a clone with a worktree it cannot find inside the path, and says why.
 
 `clean` deletes exactly what it is given, uncommitted changes and unpushed commits included, and keeps no backup. Move anything worth keeping into the project it belongs to first. Pass it the path, and the same `--root` that `new` was given, if any. Run it from outside the folder it removes, since it cannot delete the folder it runs in:
 

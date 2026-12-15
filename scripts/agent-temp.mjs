@@ -676,13 +676,22 @@ function registrationIssue(stores, registrations) {
     const unreadable = { store, reason: `has an incomplete or unreadable worktree registration in ${dir}`, unreadable: true };
     try {
       if (!lstatSync(dir).isDirectory()) return unreadable;
+      // Git chooses a registration by path. Check the whole store before
+      // suggesting a command, since a moved checkout can share that path.
+      const paths = new Map();
       for (const name of readdirSync(dir)) {
         const entry = join(dir, name);
         const named = registeredCheckout(entry);
         if (!named) return unreadable;
+        const resolved = realOrSelf(named);
+        const key = foldsCase ? resolved.toLowerCase() : resolved;
+        if (paths.has(key)) return { store, ambiguous: true, reason: `has multiple registrations for ${named}` };
+        paths.set(key, { entry, named, resolved });
+      }
+      for (const { entry, named, resolved } of paths.values()) {
         const checkout = registrations.get(norm(entry));
         if (!checkout || norm(named) !== norm(checkout)) {
-          if (!present(named)) return { store, missing: true, reason: `has a worktree missing here at ${named}. It may have moved or be live on another machine` };
+          if (!present(named)) return { store, named, resolved, locked: present(join(entry, "locked")), reason: `has a worktree missing here at ${named}. It may have moved or be live on another machine` };
           return { store, reason: `has a registered worktree at ${named} that could not be confirmed inside the folder` };
         }
       }
@@ -1669,7 +1678,16 @@ function clean(root, pathArg, dryRun) {
   const { worktrees, issue } = folder ? worktreesUnder(path) : { worktrees: [] };
   if (issue?.unreadable) return kept(issue.store, issue.reason);
   if (issue) {
-    const advice = issue.missing ? "Tell the user." : "Clean your finished worktrees first.";
+    let advice = issue.ambiguous ? "Tell the user." : "Clean your finished worktrees first.";
+    if (issue.named) {
+      // Only offer a literal command for paths safe in double quotes.
+      const safe = !/["$\x60!%\x00-\x1f\u201c-\u201e]/.test(issue.store + issue.named) &&
+        (process.platform === "win32" || !(issue.store + issue.named).includes("\\"));
+      const inside = isSameOrInside(issue.named, path) && isSameOrInside(issue.resolved, path);
+      advice = issue.locked || !inside || !safe
+        ? "Tell the user."
+        : `Only if you deleted this worktree yourself and it is still missing, run git --git-dir "${issue.store}" worktree remove "${issue.named}" to drop that entry alone, then retry clean. Otherwise tell the user.`;
+    }
     fail(`refusing ${path}: ${issue.store} ${issue.reason}. ${advice}`);
   }
   if (dryRun) {
